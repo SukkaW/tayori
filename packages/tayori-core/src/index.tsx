@@ -1,11 +1,12 @@
 'use client';
 
 import { useStableHandler } from 'foxact/use-stable-handler-only-when-you-know-what-you-are-doing-or-you-will-be-fired';
-import { useStateWithDeps } from 'foxact/use-state-with-deps';
 import { nullthrow } from 'foxact/nullthrow';
 import { useSingleton } from 'foxact/use-singleton';
+import { useAsyncStatus } from 'foxact/use-async-status';
+
 import { noop } from 'foxact/noop';
-import { createContext, startTransition, use, useCallback, useRef, useTransition } from 'react';
+import { createContext, use, useCallback, useRef } from 'react';
 import { stableHash } from 'stable-hash';
 
 import type { BareFetcher, SWRConfiguration, Key as SWRKey, SWRResponse } from 'swr';
@@ -202,64 +203,42 @@ export function createTayori<T extends TayoriTypes, Client extends object>(
     // millisecond, in which case a timestamp comparison would let a stale result through.
     const latestMutationTicketRef = useRef(0);
 
-    const [snap, setState] = useStateWithDeps<{
-      data: D | undefined,
-      error: unknown | undefined
-    }>({
-      data: undefined,
-      error: undefined
-    });
-
     // Our trigger may be called within startTransition or <form action /> prop
     //
     // In that case, if we store `isMutating` as a state (no matter useState or useStateWithDeps),
     // React will always schedule that `isMutating` update after the transition (by the time
     // submission already finished), which makes `isMutating` always false during the mutation.
     //
-    // So we can't store `isMutating` in a state. Instead we use `useTransition` to track async
-    // function state. `isPending` is always urgent.
-    //
-    // But startTransition returns void instead of the promise, where ourselves can't track the
-    // state anymore.
-    // So we hoist promise variable and await twice, one for startTransition and one for the actual
-    // promise result
-    const [isMutating, startMutating] = useTransition();
+    // So we need to force `isMutating` update more urgent, useSES sync lane is a good candidate for that.
+    // That's where foxact/use-async-status comes into play.
+    const status = useAsyncStatus<D>();
+    const { track, reset: resetStatus } = status;
 
     const trigger = useCallback(
       async (mutationArg: MutationArgOf<T, M>, triggerOptions?: UseMutationOptions<D, unknown>) => {
         const arg = mutationArg as Arg;
         const mutationTicket = ++latestMutationTicketRef.current;
 
-        // We could have use swrMutate function here instead of calling the backend directly
-        // But I don't want to work with optimisticData and rollbackOnError for now
-        //
-        // Because fundermentally there is a difference between useMutation and useSWRMutation,
-        // where SWR excepts POST and GET use the same key, but we can't (POST and GET are different methods)
-        //
-        // So we just normally would not have the same key for useMutation and useData/useDataImmutable
-        // (unless populateCache is enabled for special edge cases).
-        //
-        // SWR's `tags` option / `revalidateTag` cover flushing related entries after a mutation, which
-        // still doesn't justify using swrMutate here.
-        const promise = backend.call(client, method, arg) as Promise<D>;
-
         const handleSuccess = triggerOptions?.onSuccess || onSuccessFromHook;
         const handleError = triggerOptions?.onError || onErrorFromHook;
 
         const stringifiedSerializedKey = stableHash([methodKey, arg, triggerOptions]);
 
-        // we await promise to ensure React can track the promise status
-        startMutating(async () => {
-          try {
-            await promise;
-          } catch {
-            // ignore error in the transition
-          }
-        });
-
         try {
-          // here we actually await and get the result
-          const resultData = await promise;
+          // We could have use swrMutate function here instead of calling the backend directly
+          // But I don't want to work with optimisticData and rollbackOnError for now
+          //
+          // Because fundermentally there is a difference between useMutation and useSWRMutation,
+          // where SWR excepts POST and GET use the same key, but we can't (POST and GET are different methods)
+          //
+          // So we just normally would not have the same key for useMutation and useData/useDataImmutable
+          // (unless populateCache is enabled for special edge cases).
+          //
+          // SWR's `tags` option / `revalidateTag` cover flushing related entries after a mutation, which
+          // still doesn't justify using swrMutate here.
+          const resultData = await track(
+            () => backend.call(client, method, arg) as Promise<D>
+          );
 
           // We will always return current resultData for the trigger caller.
           //
@@ -315,13 +294,6 @@ export function createTayori<T extends TayoriTypes, Client extends object>(
               );
             }
 
-            startTransition(() => {
-              setState({
-                data: resultData,
-                error: undefined
-              });
-            });
-
             handleSuccess(resultData, stringifiedSerializedKey);
           }
 
@@ -329,12 +301,6 @@ export function createTayori<T extends TayoriTypes, Client extends object>(
         } catch (e) {
           // If it's reset after the mutation, we don't broadcast any state change
           if (latestMutationTicketRef.current === mutationTicket) {
-            startTransition(() => {
-              setState({
-                error: e
-              });
-            });
-
             // we are trying to re-use SWR's onError type, but we don't really have a key here
             // so let's generate one with stable-hash
             handleError(e, stringifiedSerializedKey);
@@ -346,31 +312,30 @@ export function createTayori<T extends TayoriTypes, Client extends object>(
           throw e;
         }
       },
-      [client, method, methodKey, setState, onSuccessFromHook, onErrorFromHook, populateCacheFromHook, swrMutate]
+      [client, method, methodKey, track, onSuccessFromHook, onErrorFromHook, populateCacheFromHook, swrMutate]
     );
 
     const reset = useCallback(() => {
       latestMutationTicketRef.current++;
-      setState({
-        data: undefined,
-        error: undefined
-      });
-    }, [setState]);
+      resetStatus();
+    }, [resetStatus]);
 
     return {
       trigger,
       reset,
       // Read through the tracked snapshot lazily so a property only becomes a
       // rendering dependency (and thus a re-render trigger) when the consumer
-      // actually accesses it. Spreading `snap` would eagerly read every
+      // actually accesses it. Spreading `status` would eagerly read every
       // property and defeat the re-render reduction.
       get data() {
-        return snap.data;
+        return status.data;
       },
       get error() {
-        return snap.error;
+        return status.error;
       },
-      isMutating
+      get isMutating() {
+        return status.isPending;
+      }
     } as const;
   }
 
