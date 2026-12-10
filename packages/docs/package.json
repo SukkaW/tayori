@@ -27,7 +27,7 @@
     "@fontsource/noto-sans-jp": "^5.3.2",
     "@stylexjs/babel-plugin": "^0.19.2",
     "@stylexjs/stylex": "^0.19.2",
-    "@types/node": "^20.19.43",
+    "@types/node": "^24.19.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "babel-plugin-react-compiler": "^1.0.0",

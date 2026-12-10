@@ -10,8 +10,9 @@ module.exports = require('eslint-config-sukka').sukka({
       './packages/tayori/test/gen/**/*'
     ]
   },
+  node: false,
   next: [
-    './packages/example-nextjs-app/**/*.{ts,tsx}'
+    './packages/example-nextjs-app/src/app'
   ]
 }, {
   rules: {
